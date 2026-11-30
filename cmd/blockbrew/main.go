@@ -1683,6 +1683,34 @@ func run(cfg *Config, chainParams *consensus.ChainParams) error {
 		listenAddr = ""
 	}
 
+	// Forward-declare rpcServer so hasFullHistory can observe live AssumeUTXO
+	// snapshot validation state (assigned below before networking starts).
+	var rpcServer *rpc.Server
+	hasFullHistory := func() bool {
+		if cfg.Prune > 0 || pruner.IsEnabled() {
+			return false
+		}
+		if rpcServer != nil && rpcServer.HasUnvalidatedSnapshot() {
+			return false
+		}
+		_, tipHeight := chainMgr.BestBlock()
+		if tipHeight <= 0 {
+			if st, err := chainDB.GetChainState(); err == nil && st != nil && st.BestHeight > 0 {
+				tipHeight = st.BestHeight
+			}
+		}
+		hashAt := func(h int32) (wire.Hash256, bool) {
+			if tip := chainMgr.BestBlockNode(); tip != nil {
+				if anc := tip.GetAncestor(h); anc != nil {
+					return anc.Hash, true
+				}
+			}
+			hash, err := chainDB.GetBlockHashByHeight(h)
+			return hash, err == nil
+		}
+		return chainDB.HasGenesisBlockHistory(tipHeight, hashAt)
+	}
+
 	peerMgr := p2p.NewPeerManager(p2p.PeerManagerConfig{
 		Network:     networkMagic(chainParams),
 		ChainParams: chainParams,
@@ -1699,6 +1727,7 @@ func run(cfg *Config, chainParams *consensus.ChainParams) error {
 		EnablePackageRelay:          cfg.EnablePackageRelay,
 		AdvertiseNodeBloom:          cfg.PeerBloomFilters,
 		AdvertiseNodeNetworkLimited: cfg.Prune > 0,
+		HasFullHistoryFunc:          hasFullHistory,
 		AdvertiseCompactFilters:     cfg.BlockFilterIndex,
 	})
 
@@ -1996,6 +2025,7 @@ func run(cfg *Config, chainParams *consensus.ChainParams) error {
 		EnablePackageRelay:          cfg.EnablePackageRelay,
 		AdvertiseNodeBloom:          cfg.PeerBloomFilters,
 		AdvertiseNodeNetworkLimited: cfg.Prune > 0,
+		HasFullHistoryFunc:          hasFullHistory,
 		// BIP-157: advertise NODE_COMPACT_FILTERS when blockfilterindex is
 		// active. Mirrors Core's init.cpp g_local_services |= NODE_COMPACT_FILTERS.
 		AdvertiseCompactFilters: cfg.BlockFilterIndex,
@@ -2151,7 +2181,7 @@ func run(cfg *Config, chainParams *consensus.ChainParams) error {
 		log.Printf("RPC cookie written to %s/.cookie", cfg.DataDir)
 	}
 
-	rpcServer := rpc.NewServer(
+	rpcServer = rpc.NewServer(
 		rpc.RPCConfig{
 			ListenAddr: cfg.ListenRPC,
 			Username:   cfg.RPCUser,

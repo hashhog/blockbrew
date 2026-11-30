@@ -153,17 +153,22 @@ type PeerManagerConfig struct {
 	AdvertiseNodeBloom bool
 
 	// AdvertiseNodeNetworkLimited records whether this node is running in
-	// prune mode (-prune > 0). NOTE: it does NOT gate the NODE_NETWORK_LIMITED
-	// (BIP-159, 1<<10) advertisement — that bit is set UNCONDITIONALLY for a
-	// full node in makePeerConfig, matching Core init.cpp:863 which seeds
-	// g_local_services with `NODE_NETWORK_LIMITED | NODE_WITNESS` on every run
-	// (prune and non-prune alike). NODE_NETWORK_LIMITED only asserts "I can
-	// serve at least the most recent 288 blocks", which is trivially true for a
-	// node serving the whole chain; the earlier "only when pruning" reading was
-	// wrong. This field is retained for callers that need to know prune mode is
-	// active (e.g. for the NODE_NETWORK distinction in future snapshot/IBD
-	// gating, per Core init.cpp:1947-1952).
+	// prune mode (-prune > 0). NODE_NETWORK_LIMITED (BIP-159, 1<<10) is set
+	// UNCONDITIONALLY in LocalServices/makePeerConfig (matching Core
+	// init.cpp:863, which seeds g_local_services with
+	// `NODE_NETWORK_LIMITED | NODE_WITNESS` on every run). When this flag is
+	// true, NODE_NETWORK (1<<0) is cleared per Core init.cpp:1947-1953 so a
+	// pruned node advertises NODE_NETWORK_LIMITED without NODE_NETWORK.
 	AdvertiseNodeNetworkLimited bool
+
+	// HasFullHistoryFunc, when non-nil, reports whether the node currently
+	// holds full block history from genesis (height 0 fresh datadir, or
+	// height >= 1 with block 1's body present on disk and no unvalidated
+	// snapshot gap). When it returns false, NODE_NETWORK (1<<0) is cleared
+	// from both P2P VERSION services and LocalServices() even if -prune=0
+	// (e.g. a snapshot-booted or previously-pruned datadir). nil defaults to
+	// true (full history assumed).
+	HasFullHistoryFunc func() bool
 
 	// AdvertiseCompactFilters controls whether NODE_COMPACT_FILTERS (BIP-157,
 	// 1<<6) is OR'd into our advertised service bits in the version handshake.
@@ -2380,42 +2385,15 @@ func (pm *PeerManager) makePeerConfig() PeerConfig {
 	// Wrap the OnAddr listener to add addresses to our book
 	listeners := pm.wrapListeners()
 
-	// Advertised service bits.  NODE_BLOOM (BIP-111) is OR'd in only when
-	// `-peerbloomfilters` is on (default), mirroring Core's init.cpp:1104:
-	//
-	//     if (args.GetBoolArg("-peerbloomfilters", DEFAULT_PEERBLOOMFILTERS))
-	//         g_local_services = ServiceFlags(g_local_services | NODE_BLOOM);
-	//
-	// Advertising NODE_BLOOM tells peers we will honor BIP-35 "mempool"
-	// requests; main.go's OnMempool gate uses the same flag so the
-	// advertisement and the handler stay in sync.
-	// BIP-159 (NODE_NETWORK_LIMITED, 1<<10) is advertised UNCONDITIONALLY by a
-	// full node, NOT only in prune mode. Core's init.cpp:863 seeds
-	// g_local_services with `NODE_NETWORK_LIMITED | NODE_WITNESS` for every
-	// run, then OR's in NODE_NETWORK for non-prune (init.cpp:1950). A
-	// non-pruned full node therefore advertises NETWORK + NETWORK_LIMITED +
-	// WITNESS: NODE_NETWORK_LIMITED means "I can serve at least the most
-	// recent 288 blocks", which is trivially true for a node that serves the
-	// whole chain. The earlier code gated this bit on prune mode, which was
-	// backwards and dropped a flag Core always sets.
-	services := uint64(ServiceNodeNetwork | ServiceNodeWitness | ServiceNodeNetworkLimited)
+	// Advertised service bits. Derive from LocalServices() so the P2P VERSION
+	// handshake and RPC getnetworkinfo always report the exact same
+	// NODE_NETWORK / NODE_WITNESS / NODE_NETWORK_LIMITED / NODE_P2P_V2 /
+	// NODE_COMPACT_FILTERS bits. NODE_BLOOM (BIP-111) is OR'd in per-peer only
+	// when `-peerbloomfilters` is on, matching Core's net_processing.cpp
+	// (excluded from g_local_services / getnetworkinfo).
+	services := pm.LocalServices()
 	if pm.config.AdvertiseNodeBloom {
 		services |= ServiceNodeBloom
-	}
-	// BIP-324 (NODE_P2P_V2, 1<<11): signal v2 encrypted-transport support when
-	// the v2 transport is enabled. PreferV2 is wired from cfg.BIP324V2 (default
-	// ON), and when set blockbrew genuinely negotiates BIP-324 v2 on both
-	// outbound and inbound connections (with v1 fall-through), so the
-	// advertisement is honest. Mirrors Core init.cpp:988-989, which OR's
-	// NODE_P2P_V2 when `-v2transport` (DEFAULT_V2_TRANSPORT = true) is on.
-	if pm.config.PreferV2 {
-		services |= ServiceNodeP2PV2
-	}
-	// BIP-157: signal compact filter serving when the blockfilterindex is
-	// enabled, mirroring Core's net_processing.cpp handling where
-	// NODE_COMPACT_FILTERS is added when the basic filter index is active.
-	if pm.config.AdvertiseCompactFilters {
-		services |= ServiceNodeCompactFilters
 	}
 
 	return PeerConfig{
@@ -2435,17 +2413,35 @@ func (pm *PeerManager) makePeerConfig() PeerConfig {
 	}
 }
 
+// advertiseNodeNetwork reports whether NODE_NETWORK (0x1) should be
+// advertised. Mirrors Core init.cpp:863, 1947-1953: set ONLY when not in prune
+// mode (-prune == 0) AND the node holds full block history from genesis.
+func (pm *PeerManager) advertiseNodeNetwork() bool {
+	if pm.config.AdvertiseNodeNetworkLimited {
+		return false
+	}
+	if pm.config.HasFullHistoryFunc != nil && !pm.config.HasFullHistoryFunc() {
+		return false
+	}
+	return true
+}
+
 // LocalServices returns the node's advertised service flags as reported by
 // getnetworkinfo (Core's `g_local_services`). It mirrors the bits seeded in
-// init.cpp:863 + 988-989 + 1950: NODE_NETWORK | NODE_WITNESS |
-// NODE_NETWORK_LIMITED, plus NODE_P2P_V2 when v2 transport is enabled and
-// NODE_COMPACT_FILTERS when the basic filter index is served. It deliberately
-// EXCLUDES NODE_BLOOM: in modern Core NODE_BLOOM is not part of g_local_services
-// — it is OR'd per-peer when the peer holds the BloomFilter permission
-// (net_processing.cpp:1613-1614) — so it does not appear in getnetworkinfo's
-// `localservices`. Kept in sync with makePeerConfig's `services` derivation.
+// init.cpp:863 + 988-989 + 1947-1953: NODE_WITNESS | NODE_NETWORK_LIMITED
+// unconditionally, plus NODE_NETWORK only when NOT in prune mode and holding
+// full block history from genesis, plus NODE_P2P_V2 when v2 transport is
+// enabled and NODE_COMPACT_FILTERS when the basic filter index is served. It
+// deliberately EXCLUDES NODE_BLOOM: in modern Core NODE_BLOOM is not part of
+// g_local_services — it is OR'd per-peer when the peer holds the BloomFilter
+// permission (net_processing.cpp:1613-1614) — so it does not appear in
+// getnetworkinfo's `localservices`. makePeerConfig derives its service bits
+// from this method so P2P and RPC stay in sync.
 func (pm *PeerManager) LocalServices() uint64 {
-	services := uint64(ServiceNodeNetwork | ServiceNodeWitness | ServiceNodeNetworkLimited)
+	services := uint64(ServiceNodeWitness | ServiceNodeNetworkLimited)
+	if pm.advertiseNodeNetwork() {
+		services |= ServiceNodeNetwork
+	}
 	if pm.config.PreferV2 {
 		services |= ServiceNodeP2PV2
 	}
