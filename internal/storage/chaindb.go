@@ -363,6 +363,18 @@ func (c *ChainDB) FirstBody(tip int32, hashAt func(int32) (wire.Hash256, bool)) 
 	return lo, true
 }
 
+// HasGenesisBlockHistory reports whether the block store holds block 1's body
+// whenever the chain tip is at or above height 1. At height 0 (fresh datadir
+// before sync) there is no block 1 yet, so it returns true. When tip >= 1 and
+// block 1 cannot be resolved or its body is absent on disk (pruned or snapshot
+// floor), it returns false in O(1) time.
+func (c *ChainDB) HasGenesisBlockHistory(tip int32, hashAt func(int32) (wire.Hash256, bool)) bool {
+	if c == nil || tip <= 0 {
+		return true
+	}
+	return c.hasBodyAt(1, hashAt)
+}
+
 // BodyFloor is the first height of the contiguous body run ending at
 // tip. Core BlockManager::GetFirstBlock / getblockchaininfo.pruneheight:
 // "the first block unpruned, all previous blocks were pruned". Walk

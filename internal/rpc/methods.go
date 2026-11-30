@@ -1674,6 +1674,44 @@ func (s *Server) handleGetConnectionCount() (interface{}, *RPCError) {
 	return out + in, nil
 }
 
+// HasUnvalidatedSnapshot reports whether an AssumeUTXO snapshot has been
+// activated via loadtxoutset and has not yet completed background validation.
+func (s *Server) HasUnvalidatedSnapshot() bool {
+	if s == nil {
+		return false
+	}
+	s.snapshotMu.RLock()
+	act := s.snapshotActivation
+	s.snapshotMu.RUnlock()
+	return act != nil && !act.Snapshot.IsValidated()
+}
+
+// hasFullHistory reports whether this node can serve full block history from
+// genesis (Core init.cpp:1947-1953): not in prune mode, no unvalidated
+// AssumeUTXO snapshot active, and when tip >= 1 block 1's body is present on
+// disk.
+func (s *Server) hasFullHistory() bool {
+	if s.pruner.IsEnabled() {
+		return false
+	}
+	if s.HasUnvalidatedSnapshot() {
+		return false
+	}
+	if s.chainDB == nil {
+		return true
+	}
+	var tipHeight int32
+	if s.chainMgr != nil {
+		_, tipHeight = s.chainMgr.BestBlock()
+	}
+	if tipHeight <= 0 {
+		if st, err := s.chainDB.GetChainState(); err == nil && st != nil && st.BestHeight > 0 {
+			tipHeight = st.BestHeight
+		}
+	}
+	return s.chainDB.HasGenesisBlockHistory(tipHeight, s.hashAtHeight)
+}
+
 func (s *Server) handleGetNetworkInfo() (interface{}, *RPCError) {
 	outbound, inbound := 0, 0
 	// networkActive mirrors the node-global P2P-active flag toggled by
@@ -1699,14 +1737,22 @@ func (s *Server) handleGetNetworkInfo() (interface{}, *RPCError) {
 
 	// localservices: report the node's actual advertised service flags (Core's
 	// g_local_services), not a hardcoded constant. The PeerManager owns the
-	// canonical derivation (NETWORK | WITNESS | NETWORK_LIMITED, + P2P_V2 when v2
-	// transport is on, + COMPACT_FILTERS when served); see PeerManager.LocalServices.
-	// Default (v2 transport on) yields 0x0c09, matching Core. Falls back to the
-	// base full-node bits if the peer manager isn't wired (e.g. RPC-only tests).
-	localServices := uint64(p2p.ServiceNodeNetwork | p2p.ServiceNodeWitness |
+	// canonical derivation (WITNESS | NETWORK_LIMITED unconditionally, plus
+	// NETWORK only when not in prune mode and holding full history from
+	// genesis, + P2P_V2 when v2 transport is on, + COMPACT_FILTERS when
+	// served); see PeerManager.LocalServices. Default unpruned (v2 transport
+	// on) yields 0x0c09, matching Core; pruned or missing block 1 body yields
+	// 0x0c08. Falls back to the base bits if the peer manager isn't wired
+	// (e.g. RPC-only tests).
+	localServices := uint64(p2p.ServiceNodeWitness |
 		p2p.ServiceNodeNetworkLimited | p2p.ServiceNodeP2PV2)
 	if s.peerMgr != nil {
 		localServices = s.peerMgr.LocalServices()
+	} else if s.hasFullHistory() {
+		localServices |= p2p.ServiceNodeNetwork
+	}
+	if !s.hasFullHistory() {
+		localServices &^= p2p.ServiceNodeNetwork
 	}
 
 	// localaddresses: our own advertised addresses (-externalip + discovered),
