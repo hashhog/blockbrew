@@ -1602,6 +1602,12 @@ func (s *Server) handleGetPeerInfo() (interface{}, *RPCError) {
 	peers := s.peerMgr.ConnectedPeers()
 	result := make([]PeerInfo, 0, len(peers))
 
+	var presyncByAddr map[string]int32
+	var inflightByAddr map[string][]int
+	if s.syncMgr != nil {
+		presyncByAddr, inflightByAddr = s.syncMgr.PeerSyncStats(peers)
+	}
+
 	for i, p := range peers {
 		services := p.Services()
 		connType := s.peerMgr.ConnTypeName(p.Address())
@@ -1615,8 +1621,12 @@ func (s *Server) handleGetPeerInfo() (interface{}, *RPCError) {
 		presyncedHeaders := int32(-1)
 		inflight := []int{}
 		if s.syncMgr != nil {
-			presyncedHeaders = s.syncMgr.PresyncHeightForPeer(p.Address())
-			inflight = s.syncMgr.InflightHeightsForPeer(p)
+			if h, ok := presyncByAddr[p.Address()]; ok {
+				presyncedHeaders = h
+			}
+			if heights := inflightByAddr[p.Address()]; len(heights) > 0 {
+				inflight = heights
+			}
 		}
 		result = append(result, PeerInfo{
 			ID:                    i,

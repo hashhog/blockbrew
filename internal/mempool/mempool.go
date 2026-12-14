@@ -432,6 +432,10 @@ type TxEntry struct {
 	// (RecursiveDynamicUsage of the transaction), set when the entry enters
 	// the pool. See memusage.go.
 	memInner int64
+
+	// wtxHash caches entry.Tx.WTxHash() while the entry is indexed in mp.byWtxid.
+	wtxHash wire.Hash256
+	hasWtx  bool
 }
 
 // AncestorFeeRate returns the ancestor fee rate (sat/vB).
@@ -594,6 +598,7 @@ type Mempool struct {
 	mu          sync.RWMutex
 	config      Config
 	pool        map[wire.Hash256]*TxEntry     // txid -> TxEntry
+	byWtxid     map[wire.Hash256]*TxEntry     // wtxid -> TxEntry (O(1) GetTxByWTxid)
 	outpoints   map[wire.OutPoint]wire.Hash256 // spent outpoint -> spending txid
 	orphans     map[wire.Hash256]*orphanEntry  // Orphan transactions (missing inputs)
 	totalSize   int64                          // Total virtual size of all mempool txs
@@ -716,6 +721,7 @@ func New(config Config, utxoSet consensus.UTXOView) *Mempool {
 	return &Mempool{
 		config:               config,
 		pool:                 make(map[wire.Hash256]*TxEntry),
+		byWtxid:              make(map[wire.Hash256]*TxEntry),
 		outpoints:            make(map[wire.OutPoint]wire.Hash256),
 		orphans:              make(map[wire.Hash256]*orphanEntry),
 		utxoSet:              utxoSet,
@@ -2627,18 +2633,23 @@ func (mp *Mempool) HasTransaction(txHash wire.Hash256) bool {
 }
 
 // GetTxByWTxid returns the mempool transaction with the given witness txid,
-// or nil if no such transaction is in the mempool. Used by BIP-331 package
-// relay to satisfy "getpkgtxns" requests.
+// or nil if no such transaction is in the mempool. Used by BIP-339 tx-inv
+// dedup, getdata serving, and BIP-331 getpkgtxns.
 //
-// Implementation note: the mempool indexes by txid, not wtxid, so this is a
-// linear scan. BIP-331 caps a single getpkgtxns at 25 wtxids, so the worst
-// case is 25 * |mempool| comparisons, which is acceptable for the package
-// relay use case (peer-driven, rate-limited).
+// Backed by the O(1) mp.byWtxid index maintained in noteEntryAddedLocked /
+// noteEntryRemovedLocked. Falls back to scanning mp.pool only when a unit test
+// bypassed the pool helpers and mutated mp.pool directly.
 func (mp *Mempool) GetTxByWTxid(wtxid wire.Hash256) *wire.MsgTx {
 	mp.mu.RLock()
 	defer mp.mu.RUnlock()
+	if entry, ok := mp.byWtxid[wtxid]; ok {
+		return entry.Tx
+	}
+	if len(mp.byWtxid) == len(mp.pool) {
+		return nil
+	}
 	for _, entry := range mp.pool {
-		if entry.Tx.WTxHash() == wtxid {
+		if entry.Tx != nil && entry.Tx.WTxHash() == wtxid {
 			return entry.Tx
 		}
 	}
@@ -3342,6 +3353,7 @@ func (mp *Mempool) Clear() {
 	defer mp.mu.Unlock()
 
 	mp.pool = make(map[wire.Hash256]*TxEntry)
+	mp.byWtxid = make(map[wire.Hash256]*TxEntry)
 	mp.outpoints = make(map[wire.OutPoint]wire.Hash256)
 	mp.orphans = make(map[wire.Hash256]*orphanEntry)
 	mp.totalSize = 0

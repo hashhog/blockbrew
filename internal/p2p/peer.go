@@ -39,6 +39,11 @@ const (
 	SendQueueSize    = 50
 )
 
+// OutboundHandshakeTimeout bounds the version/verack handshake on outbound
+// connections so a peer that accepts TCP and stalls before verack cannot hold
+// an automatic outbound slot open for the full 60 s inbound HandshakeTimeout.
+var OutboundHandshakeTimeout = 15 * time.Second
+
 // DefaultMaxSendBuffer is Core's -maxsendbuffer default in bytes
 // (DEFAULT_MAXSENDBUFFER = 1000, times 1000; net.h, init.cpp).
 const DefaultMaxSendBuffer = 1 * 1000 * 1000
@@ -486,6 +491,17 @@ func NewOutboundPeer(addr string, config PeerConfig) (*Peer, error) {
 
 	// Negotiate transport (v1 or v2)
 	if tryV2 {
+		// Bound outbound BIP-324 v2 negotiation with ConnectTimeout. Without a
+		// socket deadline here, a v1-only or silent peer that accepts TCP and
+		// never replies to our ElligatorSwift pubkey blocks NegotiateTransport
+		// indefinitely, leaking the caller's pendingFull outbound reservation.
+		v2Timeout := ConnectTimeout
+		if v2Timeout <= 0 {
+			v2Timeout = DefaultConnectTimeout
+		}
+		v2Deadline := time.Now().Add(v2Timeout)
+		_ = conn.SetReadDeadline(v2Deadline)
+		_ = conn.SetWriteDeadline(v2Deadline)
 		transport, err := NegotiateTransport(conn, config.Network, true, true)
 		if err != nil {
 			// The v2 handshake failed. We have already written our ellswift
@@ -508,6 +524,8 @@ func NewOutboundPeer(addr string, config PeerConfig) (*Peer, error) {
 			p.setupConn()
 			p.transport = NewV1Transport(fresh, config.Network)
 		} else {
+			_ = conn.SetReadDeadline(time.Time{})
+			_ = conn.SetWriteDeadline(time.Time{})
 			p.transport = transport
 			p.v2Transport = transport.IsEncrypted()
 			if p.v2Transport {
@@ -606,12 +624,18 @@ func (p *Peer) Start() error {
 	}
 
 	// Wait for handshake with timeout
+	handshakeTimeout := HandshakeTimeout
+	if !p.inbound && OutboundHandshakeTimeout > 0 && OutboundHandshakeTimeout < handshakeTimeout {
+		handshakeTimeout = OutboundHandshakeTimeout
+	}
+	timer := time.NewTimer(handshakeTimeout)
+	defer timer.Stop()
 	select {
 	case <-p.handshakeDone:
 		// Handshake completed successfully
 		return nil
-	case <-time.After(HandshakeTimeout):
-		p.DisconnectFor(fmt.Sprintf("handshake not done after %s", HandshakeTimeout))
+	case <-timer.C:
+		p.DisconnectFor(fmt.Sprintf("handshake not done after %s", handshakeTimeout))
 		return ErrHandshakeFailed
 	case <-p.quit:
 		return ErrPeerDisconnected
