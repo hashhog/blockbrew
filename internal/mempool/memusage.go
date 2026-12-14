@@ -117,6 +117,12 @@ func (mp *Mempool) noteEntryAddedLocked(entry *TxEntry) {
 	if entry.Tx != nil {
 		entry.memInner = txInnerUsage(entry.Tx)
 		mp.cachedInnerUsage += entry.memInner
+		entry.wtxHash = entry.Tx.WTxHash()
+		entry.hasWtx = true
+		if mp.byWtxid == nil {
+			mp.byWtxid = make(map[wire.Hash256]*TxEntry)
+		}
+		mp.byWtxid[entry.wtxHash] = entry
 	}
 	mp.noteRandomizedAddLocked()
 }
@@ -127,6 +133,10 @@ func (mp *Mempool) noteEntryRemovedLocked(entry *TxEntry) {
 	if entry != nil {
 		mp.cachedInnerUsage -= entry.memInner
 		entry.memInner = 0
+		if entry.hasWtx {
+			delete(mp.byWtxid, entry.wtxHash)
+			entry.hasWtx = false
+		}
 	}
 	mp.noteRandomizedRemoveLocked()
 }

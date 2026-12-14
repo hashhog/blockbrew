@@ -81,6 +81,18 @@ const (
 	// arriving, which cancelled the pipeline the previous commit added.
 	FirstByteTimeout = 16 * time.Second
 
+	// TipFirstByteTimeout is the tighter at-tip no-first-byte timeout used
+	// when another connected witness peer has already announced the block's
+	// height (Cell 1b(a)): rotates off a mute peer in 10s rather than 16s.
+	TipFirstByteTimeout = 10 * time.Second
+
+	// TipBackupTimeout is how long an at-tip block download that has already
+	// stamped FirstByteAt may stay in flight before we hedge a parallel
+	// getdata to another witness peer that already announced the block's
+	// height. Prevents a mid-body stall or slow peer from delaying tip
+	// connection for BaseStallTimeout (128s) or 256s-512s adaptive backoff.
+	TipBackupTimeout = 12 * time.Second
+
 	// MaxStallTimeout caps adaptive per-peer backoff (double on stall).
 	MaxStallTimeout = 512 * time.Second
 
@@ -223,6 +235,11 @@ type blockRequest struct {
 	// PayloadSize is the advertised block payload length from the message
 	// header (0 until first byte). Used for the fetch-rate log line.
 	PayloadSize uint32
+
+	// BackupPeers records peer addresses that have already been sent a hedged
+	// at-tip backup getdata for this in-flight attempt (TipBackupTimeout).
+	BackupPeers  map[string]struct{}
+	LastBackupAt time.Time
 }
 
 // stallBackoff returns the re-request delay after the nth stall reset:
@@ -284,6 +301,8 @@ func releasePeerSlot(req *blockRequest) {
 	req.Peer = nil
 	req.FirstByteAt = time.Time{}
 	req.PayloadSize = 0
+	req.BackupPeers = nil
+	req.LastBackupAt = time.Time{}
 }
 
 func (req *blockRequest) noteFailedPeer(addr string) {
@@ -420,6 +439,8 @@ func (sm *SyncManager) rotateTimedOutRequest(req *blockRequest) {
 	req.NextRetryAt = time.Time{}
 	req.FirstByteAt = time.Time{}
 	req.PayloadSize = 0
+	req.BackupPeers = nil
+	req.LastBackupAt = time.Time{}
 	delete(sm.inflight, req.Hash)
 	sm.armPeerPipelineHeadLocked(peer)
 }
@@ -565,6 +586,8 @@ func applyNearbyStallReset(queue []*blockRequest, nh int32, inflight map[wire.Ha
 			req.Peer = nil
 			req.FirstByteAt = time.Time{}
 			req.PayloadSize = 0
+			req.BackupPeers = nil
+			req.LastBackupAt = time.Time{}
 			delete(inflight, req.Hash)
 		}
 	}
@@ -720,8 +743,10 @@ type SyncManager struct {
 	// not re-requested from every peer that announces it.  Modelled on the
 	// block `inflight` map above; entries expire after txInflightExpiry so a
 	// dropped/never-served tx does not pin the slot forever (Core's
-	// TxRequestTracker expiry).  Protected by mu.
-	txInflight map[wire.Hash256]time.Time
+	// TxRequestTracker expiry).  Protected by txInflightMu (NOT sm.mu) so tx
+	// inv handling never contends with header/block sync or getpeerinfo RPCs.
+	txInflightMu sync.Mutex
+	txInflight   map[wire.Hash256]time.Time
 
 	// ttfbSamples are first-byte observations used to tell "this peer
 	// is slow" from "we asked while another body was still on the
@@ -2277,25 +2302,31 @@ func (sm *SyncManager) requestAnnouncedTxs(peer *Peer, invs []*InvVect) {
 		return
 	}
 
-	var getData []*InvVect
-	now := time.Now()
-
-	sm.mu.Lock()
+	var candidates []*InvVect
 	for _, inv := range invs {
 		baseType := inv.Type &^ InvWitnessFlag
 
-		// Already in the mempool? Nothing to request. For wtxid
-		// announcements we must look up by wtxid; txid announcements by txid.
+		// Check mempool membership OUTSIDE any SyncManager lock so mempool
+		// contention or lookups never block header/block sync or getpeerinfo.
 		var have bool
 		if baseType == InvTypeWtx {
 			have = sm.mempool.GetTxByWTxid(inv.Hash) != nil
 		} else {
 			have = sm.mempool.HasTransaction(inv.Hash)
 		}
-		if have {
-			continue
+		if !have {
+			candidates = append(candidates, inv)
 		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
 
+	var getData []*InvVect
+	now := time.Now()
+
+	sm.txInflightMu.Lock()
+	for _, inv := range candidates {
 		// Already requested (and not yet expired)? Don't re-request.
 		if reqAt, ok := sm.txInflight[inv.Hash]; ok {
 			if now.Sub(reqAt) < txInflightExpiry {
@@ -2308,7 +2339,7 @@ func (sm *SyncManager) requestAnnouncedTxs(peer *Peer, invs []*InvVect) {
 		// Request the same type/hash the peer announced (respects BIP-339).
 		getData = append(getData, &InvVect{Type: inv.Type, Hash: inv.Hash})
 	}
-	sm.mu.Unlock()
+	sm.txInflightMu.Unlock()
 
 	if len(getData) > 0 {
 		peer.SendMessage(&MsgGetData{InvList: getData})
@@ -2322,10 +2353,10 @@ func (sm *SyncManager) requestAnnouncedTxs(peer *Peer, invs []*InvVect) {
 // because either could have been the announced/in-flight hash depending on the
 // announcing peer's BIP-339 negotiation.
 func (sm *SyncManager) NotifyTxReceived(txid, wtxid wire.Hash256) {
-	sm.mu.Lock()
+	sm.txInflightMu.Lock()
 	delete(sm.txInflight, txid)
 	delete(sm.txInflight, wtxid)
-	sm.mu.Unlock()
+	sm.txInflightMu.Unlock()
 }
 
 // sendPeriodicGetHeaders sends getheaders to connected peers to discover new
@@ -2587,6 +2618,11 @@ func (sm *SyncManager) HandleNotFound(peer *Peer, msg *MsgNotFound) {
 		// other peers and cancel them over and over, stalling IBD and tip
 		// sync.
 		if req.Peer != peer {
+			if peer != nil && req.BackupPeers != nil {
+				if _, wasBackup := req.BackupPeers[peer.Address()]; wasBackup {
+					req.noteFailedPeer(peer.Address())
+				}
+			}
 			continue
 		}
 
@@ -3151,6 +3187,9 @@ func (sm *SyncManager) StartBlockDownload() {
 					go sm.blockDownloadLoop()
 				}
 				return
+			}
+			if sm.blockDownloadLoopRunning.CompareAndSwap(false, true) {
+				go sm.blockDownloadLoop()
 			}
 			log.Printf("sync: StartBlockDownload called but block queue already populated (floor=%d)", floorH)
 			return
@@ -3912,16 +3951,33 @@ func (sm *SyncManager) requestBlocks() {
 
 }
 
-// checkStaleRequests detects and handles timed-out block requests.
+// checkStaleRequests detects and handles timed-out block requests, and at tip
+// hedges backup getdata requests to other announcing peers when a slow or
+// mid-body stalled peer has not finished within TipBackupTimeout.
 func (sm *SyncManager) checkStaleRequests() {
+	type tipHedge struct {
+		peer *Peer
+		req  *blockRequest
+	}
+	var hedges []tipHedge
+
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	now := time.Now()
 	timedOut := 0
 	evictedDead := 0
 	var dead []wire.Hash256
 	var stale []*blockRequest
+	atTip := sm.headersSynced && !sm.ibdActive.Load()
+	var peerInflight map[string]int
+	if atTip && sm.peerMgr != nil && len(sm.inflight) > 0 {
+		peerInflight = make(map[string]int, len(sm.inflight))
+		for _, r := range sm.inflight {
+			if r != nil && r.Peer != nil {
+				peerInflight[r.Peer.Address()]++
+			}
+		}
+	}
 	for hash, req := range sm.inflight {
 		// W13 fix: if the owning peer is gone (disconnected or flagged for
 		// ban), free the slot immediately — don't wait for the adaptive
@@ -3932,6 +3988,30 @@ func (sm *SyncManager) checkStaleRequests() {
 		}
 		if now.Sub(req.RequestAt) > sm.requestTimeout(req) {
 			stale = append(stale, req)
+			continue
+		}
+		// At tip, if a peer stamped FirstByteAt and has still not finished
+		// within TipBackupTimeout, hedge a backup getdata to another witness
+		// peer that already announced this height so a mid-body stall or slow
+		// peer does not delay tip connection for BaseStallTimeout (128s+).
+		if atTip && !req.FirstByteAt.IsZero() && sm.peerMgr != nil {
+			since := req.RequestAt
+			if !req.LastBackupAt.IsZero() {
+				since = req.LastBackupAt
+			}
+			if now.Sub(since) >= TipBackupTimeout {
+				if backup := sm.selectTipBackupPeerLocked(req, peerInflight); backup != nil {
+					if req.BackupPeers == nil {
+						req.BackupPeers = make(map[string]struct{})
+					}
+					req.BackupPeers[backup.Address()] = struct{}{}
+					req.LastBackupAt = now
+					peerInflight[backup.Address()]++
+					hedges = append(hedges, tipHedge{peer: backup, req: req})
+					log.Printf("sync: tip block %d still in flight from %s after %s — hedging getdata to announcer %s",
+						req.Height, req.Peer.Address(), now.Sub(req.RequestAt).Round(time.Millisecond), backup.Address())
+				}
+			}
 		}
 	}
 	for _, hash := range dead {
@@ -3957,7 +4037,7 @@ func (sm *SyncManager) checkStaleRequests() {
 				addr = req.Peer.Address()
 			}
 			log.Printf("sync: fetch no-first-byte height=%d peer=%s wait=%s ttfb-timeout=%s — rotating",
-				req.Height, addr, now.Sub(req.RequestAt).Round(time.Millisecond), FirstByteTimeout)
+				req.Height, addr, now.Sub(req.RequestAt).Round(time.Millisecond), sm.requestTimeout(req))
 			if sm.isPeerPipelineHeadLocked(req) {
 				extra := sm.rotateMutePeerPipelineLocked(req)
 				if extra > 1 {
@@ -3974,6 +4054,84 @@ func (sm *SyncManager) checkStaleRequests() {
 	if timedOut > 0 {
 		log.Printf("sync: %d block requests timed out, will retry with peer rotation", timedOut)
 	}
+	sm.mu.Unlock()
+
+	for _, h := range hedges {
+		if !h.peer.SendMessage(&MsgGetData{InvList: []*InvVect{{Type: InvTypeWitnessBlock, Hash: h.req.Hash}}}) {
+			sm.mu.Lock()
+			delete(h.req.BackupPeers, h.peer.Address())
+			sm.mu.Unlock()
+		}
+	}
+}
+
+// hasAlternateTipPeerLocked reports whether another eligible connected witness
+// peer has already announced a height covering req.Height. Caller holds sm.mu.
+func (sm *SyncManager) hasAlternateTipPeerLocked(req *blockRequest) bool {
+	if sm.peerMgr == nil || req == nil {
+		return false
+	}
+	ownerAddr := ""
+	if req.Peer != nil {
+		ownerAddr = req.Peer.Address()
+	}
+	for _, p := range sm.peerMgr.ConnectedPeers() {
+		if p == nil || p == req.Peer || !p.IsConnected() || p.ShouldBan() || !p.CanServeWitnesses() {
+			continue
+		}
+		addr := p.Address()
+		if addr == ownerAddr {
+			continue
+		}
+		if req.FailedPeers != nil {
+			if _, failed := req.FailedPeers[addr]; failed {
+				continue
+			}
+		}
+		if p.SyncedHeaders() >= req.Height {
+			return true
+		}
+	}
+	return false
+}
+
+// selectTipBackupPeerLocked picks an eligible connected witness peer that
+// already announced req.Height and has not yet been asked for req.
+// Caller holds sm.mu.
+func (sm *SyncManager) selectTipBackupPeerLocked(req *blockRequest, peerInflight map[string]int) *Peer {
+	if sm.peerMgr == nil || req == nil {
+		return nil
+	}
+	ownerAddr := ""
+	if req.Peer != nil {
+		ownerAddr = req.Peer.Address()
+	}
+	for _, p := range sm.peerMgr.ConnectedPeers() {
+		if p == nil || p == req.Peer || !p.IsConnected() || p.ShouldBan() || !p.CanServeWitnesses() {
+			continue
+		}
+		addr := p.Address()
+		if addr == ownerAddr {
+			continue
+		}
+		if peerInflight[addr] >= MaxBlocksPerPeer {
+			continue
+		}
+		if req.FailedPeers != nil {
+			if _, failed := req.FailedPeers[addr]; failed {
+				continue
+			}
+		}
+		if req.BackupPeers != nil {
+			if _, asked := req.BackupPeers[addr]; asked {
+				continue
+			}
+		}
+		if p.SyncedHeaders() >= req.Height {
+			return p
+		}
+	}
+	return nil
 }
 
 // getStallTimeout returns the current stall timeout for a peer.
@@ -3989,8 +4147,9 @@ func (sm *SyncManager) getStallTimeout(peer *Peer) time.Duration {
 }
 
 // requestTimeout is the per-request download deadline. Mute (no first
-// byte of the body) uses FirstByteTimeout so we rotate in seconds, not
-// the 128s complete-transfer window. Once bytes are flowing, the
+// byte of the body) uses FirstByteTimeout (or TipFirstByteTimeout at tip when
+// another peer has already announced the block's height) so we rotate in
+// seconds, not the 128s complete-transfer window. Once bytes are flowing, the
 // complete-transfer timeout (BaseStallTimeout, possibly adapted) applies.
 //
 // Non-head inflight bodies on the same peer are waiting on the
@@ -4005,8 +4164,13 @@ func (sm *SyncManager) requestTimeout(req *blockRequest) time.Duration {
 	if req.Peer != nil && !sm.isPeerPipelineHeadLocked(req) {
 		return 24 * time.Hour
 	}
-	if req.FirstByteAt.IsZero() && FirstByteTimeout < timeout {
-		return FirstByteTimeout
+	if req.FirstByteAt.IsZero() {
+		if sm.headersSynced && !sm.ibdActive.Load() && TipFirstByteTimeout < timeout && sm.hasAlternateTipPeerLocked(req) {
+			return TipFirstByteTimeout
+		}
+		if FirstByteTimeout < timeout {
+			return FirstByteTimeout
+		}
 	}
 	return timeout
 }
@@ -4219,6 +4383,17 @@ func (sm *SyncManager) HandleBlock(peer *Peer, msg *MsgBlock) {
 						nh = existing.Height
 						resolvedHeight = true
 						peer.UpdateSyncedHeaders(existing.Height)
+						// Ignore duplicate deliveries of a block already on the
+						// active validated chain (e.g. the slower leg of a
+						// hedged at-tip fetch finishing after the backup won).
+						if sm.chainMgr != nil {
+							if tipHash, tipH := sm.chainMgr.BestBlock(); tipHash != (wire.Hash256{}) && existing.Height <= tipH {
+								if tipNode := sm.headerIndex.GetNode(tipHash); tipNode != nil && tipNode.GetAncestor(existing.Height) == existing {
+									peer.UpdateSyncedBlocks(existing.Height)
+									return
+								}
+							}
+						}
 					}
 				} else if err != nil {
 					log.Printf("sync: failed to add header for unsolicited block: %v — dropping", err)
@@ -4307,9 +4482,14 @@ func (sm *SyncManager) HandleBlock(peer *Peer, msg *MsgBlock) {
 		}
 		sm.logFetchLocked(req, peer)
 
-		// Reduce stall timeout for successful peer
+		// Reduce stall timeout for successful peer, and arm the next pipeline
+		// head on whichever peer held the inflight slot.
 		sm.decreaseStallTimeout(peer)
-		sm.armPeerPipelineHeadLocked(peer)
+		slotOwner := req.Peer
+		if slotOwner == nil {
+			slotOwner = peer
+		}
+		sm.armPeerPipelineHeadLocked(slotOwner)
 		sm.mu.Unlock()
 	}
 
@@ -5766,6 +5946,41 @@ func (sm *SyncManager) InflightHeightsForPeer(peer *Peer) []int {
 	}
 	sort.Ints(heights)
 	return heights
+}
+
+// PeerSyncStats snapshots getpeerinfo's per-peer presynced_headers and
+// inflight heights under a single sm.mu.RLock() instead of 2*N separate lock
+// acquisitions.
+func (sm *SyncManager) PeerSyncStats(peers []*Peer) (presync map[string]int32, inflight map[string][]int) {
+	presync = make(map[string]int32, len(peers))
+	inflight = make(map[string][]int, len(peers))
+	if sm == nil || len(peers) == 0 {
+		return presync, inflight
+	}
+	sm.mu.RLock()
+	for _, p := range peers {
+		if p == nil {
+			continue
+		}
+		addr := p.Address()
+		if hss, ok := sm.peerHeadersSync[addr]; ok && hss != nil {
+			presync[addr] = hss.PresyncHeight()
+		} else {
+			presync[addr] = -1
+		}
+	}
+	for _, req := range sm.inflight {
+		if req != nil && req.Peer != nil {
+			addr := req.Peer.Address()
+			inflight[addr] = append(inflight[addr], int(req.Height))
+		}
+	}
+	sm.mu.RUnlock()
+	for addr, heights := range inflight {
+		sort.Ints(heights)
+		inflight[addr] = heights
+	}
+	return presync, inflight
 }
 
 // PresyncHeightForPeer is getpeerinfo.presynced_headers: the PRESYNC

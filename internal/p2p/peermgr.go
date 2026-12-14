@@ -245,6 +245,7 @@ type PeerManager struct {
 	peers          map[string]*PeerInfo // addr -> PeerInfo (all connected peers)
 	outbound       int                  // Count of full-relay outbound peers
 	blockRelayOnly int                  // Count of block-relay-only outbound peers
+	manual         int                  // Count of manual (addnode / -connect) outbound peers
 	inbound        int                  // Count of inbound peers
 	addrBook       *AddressBook         // Known addresses
 	banned         map[string]*BanInfo  // IP -> ban info
@@ -252,6 +253,7 @@ type PeerManager struct {
 	listener       net.Listener         // TCP listener for inbound
 	quit           chan struct{}        // Signal to stop
 	quitOnce       sync.Once            // Ensure quit is closed only once
+	refillCh       chan struct{}        // Wakes connectionHandler immediately on outbound loss/failure
 	wg             sync.WaitGroup       // Wait for goroutines
 	started        bool                 // Whether the manager has started
 	subnetCounts   map[string]int       // subnet -> count of outbound connections (for diversity)
@@ -474,6 +476,7 @@ func NewPeerManager(config PeerManagerConfig) *PeerManager {
 		banned:       make(map[string]*BanInfo),
 		subnetCounts: make(map[string]int),
 		quit:         make(chan struct{}),
+		refillCh:     make(chan struct{}, 1),
 		rng:          rand.New(rand.NewSource(time.Now().UnixNano())),
 		localAddrs:   newLocalAddrTable(),
 	}
@@ -716,14 +719,22 @@ func (pm *PeerManager) BanPeer(addr string, duration time.Duration, reason strin
 
 	// Find and disconnect any peers from this IP
 	var toDisconnect []*Peer
+	needRefill := false
 	for peerAddr, info := range pm.peers {
 		if extractIP(peerAddr) == ip {
 			delete(pm.peers, peerAddr)
 			pm.updatePeerCounts(info, -1)
+			if info.connType == ConnFullRelay || info.connType == ConnBlockRelayOnly {
+				needRefill = true
+			}
 			toDisconnect = append(toDisconnect, info.peer)
 		}
 	}
 	pm.mu.Unlock()
+
+	if needRefill {
+		pm.signalRefill()
+	}
 
 	// Disconnect outside of lock
 	for _, p := range toDisconnect {
@@ -764,8 +775,10 @@ func (pm *PeerManager) updatePeerCounts(info *PeerInfo, delta int) {
 			}
 		}
 	case ConnManual:
-		// Manual connections count toward outbound but bypass the cap check.
-		pm.outbound += delta
+		// Manual connections are tracked separately from automatic full-relay
+		// outbound peers (Core CConnman keeps MANUAL separate from
+		// MAX_OUTBOUND_FULL_RELAY_CONNECTIONS = 8).
+		pm.manual += delta
 		if info.subnet != "" {
 			pm.subnetCounts[info.subnet] += delta
 			if pm.subnetCounts[info.subnet] <= 0 {
@@ -877,11 +890,16 @@ func (pm *PeerManager) handlePeerBan(p *Peer) {
 func (pm *PeerManager) disconnectPeerOnly(addr string) {
 	pm.mu.Lock()
 	info, ok := pm.peers[addr]
+	needRefill := false
 	if ok {
 		delete(pm.peers, addr)
 		pm.updatePeerCounts(info, -1)
+		needRefill = info.connType == ConnFullRelay || info.connType == ConnBlockRelayOnly
 	}
 	pm.mu.Unlock()
+	if needRefill {
+		pm.signalRefill()
+	}
 	if ok {
 		log.Printf("disconnecting peer %s (local-addr misbehavior, no ban)", addr)
 		info.peer.Disconnect()
@@ -938,11 +956,11 @@ func (pm *PeerManager) cleanupBans() {
 }
 
 // PeerCount returns the number of connected peers (outbound, inbound).
-// Outbound includes both full-relay and block-relay-only connections.
+// Outbound includes full-relay, block-relay-only, and manual outbound connections.
 func (pm *PeerManager) PeerCount() (outbound, inbound int) {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
-	return pm.outbound + pm.blockRelayOnly, pm.inbound
+	return pm.outbound + pm.blockRelayOnly + pm.manual, pm.inbound
 }
 
 // PeerCountByType returns detailed peer counts by connection type.
@@ -1483,6 +1501,10 @@ func (pm *PeerManager) connectionHandler() {
 			// DNS-failure hang: with DNS off (or unreachable) and an empty book,
 			// the node now seeds itself instead of idling forever with zero peers.
 			pm.maybeAddFixedSeeds(connStart)
+
+			// Kick off the first outbound refill immediately instead of idling
+			// for a full ConnectionAttemptInterval.
+			pm.openConnectionsTick()
 		}
 	}
 
@@ -1536,6 +1558,12 @@ func (pm *PeerManager) connectionHandler() {
 
 	for {
 		select {
+		case <-pm.refillCh:
+			if !pm.NetworkActive() || pm.connectMode() {
+				continue
+			}
+			pm.openConnectionsTick()
+
 		case <-ticker.C:
 			// Network-active gate (Core net.cpp:2351/3022/3219): while
 			// networking is disabled the outbound connect loop holds off
@@ -1641,6 +1669,18 @@ func (pm *PeerManager) connectionHandler() {
 	}
 }
 
+// signalRefill wakes connectionHandler for an immediate outbound refill pass.
+// Non-blocking: a pending wakeup is already queued.
+func (pm *PeerManager) signalRefill() {
+	if pm.refillCh == nil {
+		return
+	}
+	select {
+	case pm.refillCh <- struct{}{}:
+	default:
+	}
+}
+
 // openConnectionsTick is one pass of the outbound refill: dial for any
 // full-relay / block-relay-only slot that is below target.
 func (pm *PeerManager) openConnectionsTick() {
@@ -1655,9 +1695,15 @@ func (pm *PeerManager) openConnectionsTick() {
 
 // launchOutbound starts up to n dials of the given type, in parallel.
 func (pm *PeerManager) launchOutbound(connType ConnType, n int) {
+	if n <= 0 {
+		return
+	}
 	// A pick can come back as an address that is already connected or being
-	// dialed; bound the picks so a small book cannot spin here.
-	for picks := 0; n > 0 && picks < 4*n+8; picks++ {
+	// dialed; bound the picks with a fixed budget for this pass rather than
+	// re-evaluating against the shrinking n (which used to drop the bound to
+	// 12 on the last slot and abort with 7/8 filled).
+	maxPicks := 8*n + 16
+	for picks := 0; n > 0 && picks < maxPicks; picks++ {
 		ka := pm.pickAddressWithDiversity(connType)
 		if ka == nil {
 			return
@@ -2001,6 +2047,7 @@ func (pm *PeerManager) connectOutbound(ka *KnownAddress, connType ConnType, rele
 	if dial == nil {
 		dial = NewOutboundPeer
 	}
+	dialStart := time.Now()
 	peer, err := dial(addr, peerConfig)
 	if err != nil {
 		// Connection failed. Mark the outcome so Attempts doesn't climb
@@ -2008,6 +2055,23 @@ func (pm *PeerManager) connectOutbound(ka *KnownAddress, connType ConnType, rele
 		// it at dial start for non-feelers).
 		if connType != ConnFeeler {
 			pm.addrBook.MarkFailed(addr)
+		}
+		releaseOnce()
+		if connType == ConnFullRelay || connType == ConnBlockRelayOnly {
+			// Immediately schedule a replacement dial so an unreachable host
+			// does not cost an extra ConnectionAttemptInterval tick. Pace
+			// sub-100ms instant local failures (e.g. ENETUNREACH) to avoid a
+			// hot spin during a local network outage.
+			if wait := 100*time.Millisecond - time.Since(dialStart); wait > 0 {
+				t := time.NewTimer(wait)
+				select {
+				case <-t.C:
+				case <-pm.quit:
+					t.Stop()
+					return
+				}
+			}
+			pm.signalRefill()
 		}
 		return
 	}
@@ -2364,15 +2428,20 @@ func (pm *PeerManager) removePeer(peer *Peer) {
 	addr := peer.Address()
 
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
 	info, ok := pm.peers[addr]
-	if !ok {
-		return // Already removed
+	if !ok || info.peer != peer {
+		pm.mu.Unlock()
+		return // Already removed or superseded by a newer connection
 	}
 
 	delete(pm.peers, addr)
 	pm.updatePeerCounts(info, -1)
+	needRefill := info.connType == ConnFullRelay || info.connType == ConnBlockRelayOnly
+	pm.mu.Unlock()
+
+	if needRefill {
+		pm.signalRefill()
+	}
 }
 
 // makePeerConfig creates a PeerConfig for new peers.
